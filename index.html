@@ -255,7 +255,7 @@ function demoHands(t) {
 
 // ---------- 主迴圈 ----------
 let last = now(), landmarker = null, delegateNow = '', makeLm = null, lastTs = 0;
-// 遠端紀錄：手機上看不到 console，打一個 GET 讓 Mac 那邊的伺服器紀錄下來
+// 遠端紀錄：公開版關掉（原本打 GET 給 Mac 本機伺服器記 log）
 let lastLog = 0, seen = 0, frames = 0;
 const rlog = () => {};
 function loop() {
