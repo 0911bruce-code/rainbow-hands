@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>彩虹手</title>
+<style>
+  :root { --ink: #f4f1ea; --dim: rgba(20, 18, 24, .62); }
+  html, body { margin: 0; height: 100%; background: #16141a; overflow: hidden; color: var(--ink);
+    font: 500 15px/1.4 -apple-system, "PingFang TC", sans-serif; }
+  #cam, #fx { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  #cam { transform: scaleX(-1); }
+  #hud { position: fixed; left: 20px; bottom: 20px; padding: 10px 14px; border-radius: 12px;
+    background: var(--dim); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
+  #hud b { font-weight: 700; }
+  #hud:not(.err) { display: none; }   /* 平常不顯示說明，出錯才跳出來 */
+  #state { opacity: .75; font-size: 13px; margin-top: 2px; }
+  #camPick { margin-top: 8px; max-width: 280px; font: inherit; font-size: 13px; color: var(--ink);
+    background: rgba(255, 255, 255, .1); border: 0; border-radius: 8px; padding: 4px 8px; }
+</style>
+</head>
+<body>
+<video id="cam" playsinline muted></video>
+<canvas id="fx"></canvas>
+<div id="hud"><b>雙手合起來 → 張開</b>　單手：握拳 → 張開<div id="state">載入手部辨識中…</div><select id="camPick" hidden></select></div>
+
+<script type="module">
+const DEMO = new URLSearchParams(location.search).has('demo');
+const cam = document.getElementById('cam');
+const cv = document.getElementById('fx');
+const ctx = cv.getContext('2d');
+const stateEl = document.getElementById('state');
+const off = document.createElement('canvas');   // 先畫平塗色帶，再糊進主畫面
+const octx = off.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(2, devicePixelRatio || 1);
+  W = innerWidth; H = innerHeight;
+  cv.width = off.width = W * DPR; cv.height = off.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  octx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+addEventListener('resize', resize); resize();
+
+// 卡通噴槍彩虹：6 色、柔邊、半透明
+const COLORS = ['#ff3d3d', '#ff9a2e', '#fff14d', '#52dd5c', '#3b9fff', '#9b4dff'];
+const ease = t => 1 - Math.pow(1 - Math.min(1, Math.max(0, t)), 3);
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const lerp = (a, b, t) => a + (b - a) * t;
+const now = () => performance.now() / 1000;
+let debug = false;
+addEventListener('keydown', e => { if (e.key === 'd') debug = !debug; });
+
+// ---------- 影片座標 → 畫面座標（object-fit: cover ＋ 鏡像） ----------
+function toScreen(lm) {
+  const vw = cam.videoWidth || 1280, vh = cam.videoHeight || 720;
+  const s = Math.max(W / vw, H / vh);
+  const ox = (W - vw * s) / 2, oy = (H - vh * s) / 2;
+  return { x: W - (lm.x * vw * s + ox), y: lm.y * vh * s + oy };
+}
+
+// 21 個關節點 → {c 掌心, size 手掌大小, open 張開程度}
+function summarize(lms) {
+  const p = lms.map(toScreen);
+  const palm = [0, 5, 9, 13, 17];
+  const c = { x: 0, y: 0 };
+  palm.forEach(i => { c.x += p[i].x / 5; c.y += p[i].y / 5; });
+  const size = dist(p[0], p[9]) || 1;
+  const open = [8, 12, 16, 20].reduce((s, i) => s + dist(p[i], p[0]), 0) / 4 / size;
+  return { c, size, open, pts: p };
+}
+
+// ---------- 彩虹 ----------
+// 兩端點之間往上拱的弧（比半圓高一點，像拱過頭頂），色帶同心排列，紅色在最外圈
+function arcPoints(a, b, k, bw, t0, t1, n = 48) {
+  const m = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+  const r = Math.max(dist(a, b) / 2, 1);
+  const th = Math.atan2(b.y - a.y, b.x - a.x);
+  const o = (k - (COLORS.length - 1) / 2) * bw;   // 照梗圖：k=0 紅色在內、紫色在外
+  const rx = r + o, ry = r * 1.08 + o;
+  const out = [];
+  for (let i = 0; i <= n; i++) {
+    const t = lerp(t0, t1, i / n);
+    const lx = -Math.cos(t) * rx, ly = -Math.sin(t) * ry;
+    out.push({ x: m.x + lx * Math.cos(th) - ly * Math.sin(th), y: m.y + lx * Math.sin(th) + ly * Math.cos(th) });
+  }
+  return out;
+}
+function strokePts(c, pts) {
+  c.beginPath();
+  pts.forEach((q, i) => i ? c.lineTo(q.x, q.y) : c.moveTo(q.x, q.y));
+  c.stroke();
+}
+const bandW = r => Math.max(10, r * 0.085);
+// 長度＝兩手距離；reveal 讓它從頂端中間往兩邊長出來
+function drawRainbow(a, b, reveal = 1) {
+  const r = dist(a, b) / 2, bw = bandW(r);
+  const half = Math.PI / 2 * ease(reveal);
+  octx.clearRect(0, 0, W, H);
+  octx.lineWidth = bw + 1;              // +1 讓色帶之間不留縫
+  octx.lineCap = 'round';
+  COLORS.forEach((col, k) => {
+    octx.strokeStyle = col;
+    strokePts(octx, arcPoints(a, b, k, bw, Math.PI / 2 - half, Math.PI / 2 + half));
+  });
+  // 噴槍感：一層大範圍柔光 ＋ 一層微糊的本體，都半透明讓背景透出來
+  ctx.save();
+  ctx.filter = `blur(${bw * 1.4}px)`; ctx.globalAlpha = .45;
+  ctx.drawImage(off, 0, 0, W, H);
+  ctx.filter = `blur(${bw * .28}px)`; ctx.globalAlpha = .82;
+  ctx.drawImage(off, 0, 0, W, H);
+  ctx.restore();
+}
+
+// ---------- 粒子：一律從小長大、縮小消失，不用透明度淡出 ----------
+const parts = [];
+function star(x, y, s, col, thin) {
+  ctx.fillStyle = col;
+  ctx.beginPath();
+  for (let i = 0; i < 8; i++) {
+    const rr = i % 2 ? s * (thin ? .13 : .28) : s, an = i * Math.PI / 4 - Math.PI / 2;
+    ctx.lineTo(x + Math.cos(an) * rr, y + Math.sin(an) * rr);
+  }
+  ctx.fill();
+}
+function emitSparkle(p, n = 1) {
+  for (let i = 0; i < n; i++) parts.push({
+    x: p.x + (Math.random() - .5) * 30, y: p.y + (Math.random() - .5) * 30,
+    vx: (Math.random() - .5) * 90, vy: -40 - Math.random() * 90,
+    s: 6 + Math.random() * 9, t: 0, life: .6 + Math.random() * .5,
+    col: Math.random() < .5 ? '#fff6d8' : '#ffe27a', kind: 'star' });
+}
+// 彩虹外圍一閃一閃的星星
+function twinkle(a, b) {
+  const r = dist(a, b) / 2, bw = bandW(r);
+  const at = Math.random() * Math.PI;
+  const q = arcPoints(a, b, COLORS.length - 1, bw, at, at, 1)[0];
+  const m = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, k = .75 + Math.random() * .7;
+  const big = Math.random() < .25;     // 四分之一是大顆的 bling 十字
+  parts.push({ x: m.x + (q.x - m.x) * k, y: m.y + (q.y - m.y) * k, vx: 0, vy: -6,
+    s: big ? 16 + Math.random() * 14 : 5 + Math.random() * 9, t: 0, life: .45 + Math.random() * .5,
+    col: Math.random() < .8 ? '#ffffff' : '#fff3a8', kind: 'star', g: 0, thin: true });
+}
+function shatter(a, b) {
+  const r = dist(a, b) / 2, bw = bandW(r);
+  COLORS.forEach((col, k) => arcPoints(a, b, k, bw, 0, Math.PI, 26).forEach(q => parts.push({
+    x: q.x, y: q.y, vx: (Math.random() - .5) * 60, vy: -20 - Math.random() * 60,
+    s: bw * (.45 + Math.random() * .25), t: 0, life: .8 + Math.random() * .9, col, kind: 'dot' })));
+}
+function stepParts(dt) {
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const q = parts[i];
+    q.t += dt; q.x += q.vx * dt; q.y += q.vy * dt; q.vy += (q.g ?? 30) * dt;
+    const u = q.t / q.life;
+    if (u >= 1) { parts.splice(i, 1); continue; }
+    const s = q.s * (u < .15 ? u / .15 : 1 - (u - .15) / .85);
+    if (q.kind === 'star') star(q.x, q.y, s, q.col, q.thin);
+    else { ctx.fillStyle = q.col; ctx.beginPath(); ctx.arc(q.x, q.y, s, 0, Math.PI * 2); ctx.fill(); }
+  }
+}
+
+// ---------- 手勢狀態機 ----------
+const S = {
+  armed: 0,          // 雙手合起來的時間
+  active: null,      // 正在跟著手的大彩虹 {born, a, b, lost}
+  fistAt: [0, 0],    // 單手握拳的時間（左右各一）
+  minis: [],         // 單手放出的小彩虹
+};
+// 合起來＝兩掌距離 < 1.7 個手掌；從合起來開始往外拉超過 2.1 就長出彩虹
+const CLOSE = 1.7, APART = 2.1, WINDOW = 1.6;
+
+function update(hands, t, dt) {
+  hands.sort((p, q) => p.c.x - q.c.x);   // 0＝畫面左邊那隻
+  if (hands.length >= 2) {
+    const [L, R] = hands, sz = (L.size + R.size) / 2;
+    const d = dist(L.c, R.c) / sz;
+    if (S.active) {
+      // 張開過之後再合起來才碎；碎的那一刻用上一格的大小，不要先縮到手上
+      if (d > 3) S.active.opened = true;
+      if (d < CLOSE && S.active.opened) release();
+      else { S.active.a = L.c; S.active.b = R.c; S.active.lost = 0; }
+    } else if (d < CLOSE) {
+      S.armed = t;
+    } else if (S.armed && t - S.armed < WINDOW && d > APART) {
+      S.active = { born: t, a: L.c, b: R.c, lost: 0 };
+      S.armed = 0;
+      emitSparkle(L.c, 10); emitSparkle(R.c, 10);
+    }
+  } else if (S.active) {
+    S.active.lost += dt;
+    if (S.active.lost > .35) release();
+  }
+  // 單手：握拳 → 張開，從那隻手噴一道小彩虹
+  if (!S.active) hands.forEach((h, i) => {
+    const side = hands.length === 1 ? (h.c.x < W / 2 ? 0 : 1) : i;
+    if (h.open < 1.25) S.fistAt[side] = t;
+    else if (h.open > 1.75 && S.fistAt[side] && t - S.fistAt[side] < 1) {
+      S.fistAt[side] = 0;
+      const w = h.size * 2.4;
+      S.minis.push({ born: t, x: h.c.x, y: h.c.y - h.size * .6, w });
+      emitSparkle(h.c, 8);
+    }
+  });
+  stateEl.textContent = S.active ? '🌈 彩虹！把手合起來或放下就會散掉'
+    : S.armed && t - S.armed < WINDOW ? '合起來了，張開！'
+    : hands.length >= 2 ? '看到雙手了，合起來' : hands.length ? '看到一隻手' : '舉起雙手';
+}
+function release() {
+  if (!S.active) return;
+  shatter(S.active.a, S.active.b);
+  S.active = null;
+}
+
+let dim = 0;
+function render(hands, t, dt) {
+  ctx.clearRect(0, 0, W, H);
+  // 有彩虹時畫面微微暗下來，像梗圖那種「施法」氛圍
+  dim += ((S.active ? 1 : 0) - dim) * Math.min(1, dt * 6);
+  if (dim > .01) { ctx.fillStyle = `rgba(16, 10, 40, ${.32 * dim})`; ctx.fillRect(0, 0, W, H); }
+  if (S.active) {
+    const { a, b, born } = S.active;
+    drawRainbow(a, b, (t - born) / .35);
+    twinkle(a, b); if (Math.random() < .8) twinkle(a, b);
+    if (Math.random() < .35) emitSparkle(Math.random() < .5 ? a : b, 1);
+  }
+  for (let i = S.minis.length - 1; i >= 0; i--) {
+    const m = S.minis[i], u = (t - m.born) / 1.4;
+    if (u >= 1) { S.minis.splice(i, 1); continue; }
+    // 往上飄，後半段整條縮小收掉
+    const y = m.y - ease(u) * 160, w = m.w * (u < .6 ? 1 : 1 - (u - .6) / .4);
+    if (w > 2) drawRainbow({ x: m.x - w / 2, y }, { x: m.x + w / 2, y }, u / .3);
+  }
+  stepParts(dt);
+  if (DEMO) hands.forEach(h => {   // 模擬模式用米色圓點代表手
+    ctx.fillStyle = '#f2d7b6'; ctx.beginPath(); ctx.arc(h.c.x, h.c.y, h.size * .45, 0, Math.PI * 2); ctx.fill();
+  });
+  if (debug) hands.forEach(h => {
+    ctx.fillStyle = '#fff';
+    h.pts?.forEach(q => ctx.fillRect(q.x - 2, q.y - 2, 4, 4));
+    ctx.fillText(h.open.toFixed(2), h.c.x, h.c.y);
+  });
+}
+
+// ---------- 模擬模式（沒有鏡頭時驗證畫面用）：?demo ----------
+function demoHands(t) {
+  const u = t % 6, cx = W / 2, cy = H * .68, size = Math.min(W, H) * .09;
+  let gap;
+  if (u < 1) gap = 0.9;                       // 合起來
+  else if (u < 3) gap = lerp(.9, 6.5, (u - 1) / 2);   // 慢慢張開
+  else if (u < 4.5) gap = 6.5;
+  else gap = 0.9;                             // 再合起來 → 散掉
+  const g = gap * size / 2;
+  return [{ c: { x: cx - g, y: cy }, size, open: 2 }, { c: { x: cx + g, y: cy }, size, open: 2 }];
+}
+
+// ---------- 主迴圈 ----------
+let last = now(), landmarker = null, delegateNow = '', makeLm = null, lastTs = 0;
+// 遠端紀錄：手機上看不到 console，打一個 GET 讓 Mac 那邊的伺服器紀錄下來
+let lastLog = 0, seen = 0, frames = 0;
+const rlog = () => {};
+function loop() {
+  const t = now(), dt = Math.min(.05, t - last); last = t;
+  let hands = [];
+  if (DEMO) hands = demoHands(t);
+  else if (landmarker && cam.readyState >= 2) {
+    try {
+      const ts = Math.max(lastTs + 1, performance.now()); lastTs = ts;
+      const res = landmarker.detectForVideo(cam, ts);
+      hands = (res.landmarks || []).map(summarize);
+      frames++; if (hands.length) seen++;
+    } catch (e) {
+      rlog(`detect失敗 ${delegateNow} ${e.name} ${e.message}`);
+      if (delegateNow === 'GPU' && makeLm) {   // GPU 跑不動就換 CPU 重建
+        landmarker = null; delegateNow = 'CPU';
+        makeLm('CPU').then(lm => landmarker = lm).catch(er => stateEl.textContent = '辨識模型壞了：' + er.message);
+      }
+    }
+  }
+  if (!DEMO && t - lastLog > 3) {
+    lastLog = t;
+    rlog(`狀態 ${delegateNow} 影片${cam.videoWidth}x${cam.videoHeight} 畫面${W}x${H} 偵測${frames}格 有手${seen}格 ${hands.map(h => `開${h.open.toFixed(1)}`).join(' ')} ${stateEl.textContent}`);
+    frames = seen = 0;
+  }
+  update(hands, t, dt);
+  render(hands, t, dt);
+  requestAnimationFrame(loop);
+}
+
+if (DEMO) {
+  document.body.style.background = 'radial-gradient(120% 90% at 50% 30%, #3a3346, #16141a)';
+  loop();
+} else {
+  // 鏡頭：可以從選單換（iPhone 接續互通相機、外接 webcam…）
+  const pick = document.getElementById('camPick');
+  async function openCam(id) {
+    cam.srcObject?.getTracks().forEach(tr => tr.stop());
+    const video = id ? { deviceId: { exact: id } } : { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } };   // 手機預設前鏡頭
+    cam.srcObject = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+    await cam.play();
+    const cur = cam.srcObject.getVideoTracks()[0];
+    const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+    pick.innerHTML = devs.map(d => `<option value="${d.deviceId}">${d.label || '鏡頭'}</option>`).join('');
+    pick.value = cur.getSettings().deviceId || '';
+    pick.hidden = devs.length < 1;
+    return cur.label;
+  }
+  pick.onchange = () => openCam(pick.value).catch(e => stateEl.textContent = `換鏡頭失敗：${e.name} ${e.message}`);
+  try {
+    stateEl.textContent = '開鏡頭中…';
+    await openCam();
+    stateEl.textContent = '載入手部辨識中…';
+    const { FilesetResolver, HandLandmarker } = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+    const files = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    makeLm = delegate => HandLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate },
+      runningMode: 'VIDEO', numHands: 2,
+    });
+    // 手機 Safari 的 GPU 模式有時起不來，退回 CPU
+    // iPhone Safari 的 GPU 模式不會報錯，但永遠偵測到 0 隻手（12-02 實測），所以 iOS 直接用 CPU
+    const iOS = /iPhone|iPad/.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
+    delegateNow = iOS ? 'CPU' : 'GPU';
+    landmarker = await makeLm(delegateNow).catch(e => { rlog('GPU建立失敗 ' + e.message); delegateNow = 'CPU'; return makeLm('CPU'); });
+    rlog(`辨識就緒 ${delegateNow} ${navigator.userAgent}`);
+    loop();
+  } catch (e) {
+    const why = {
+      NotAllowedError: '鏡頭權限被擋了：網址列左邊的圖示 → 允許相機，再重新整理',
+      NotFoundError: '找不到鏡頭：iPhone 要鎖定螢幕、橫放、跟 Mac 同一個 Apple ID 並開藍牙',
+      NotReadableError: '鏡頭被別的 App 佔用（FaceTime、OBS、Zoom…），關掉再重新整理',
+    }[e.name];
+    stateEl.textContent = why || `開不了鏡頭或辨識模型：${e.name} ${e.message}`;
+    rlog(`啟動失敗 ${e.name} ${e.message}`);
+    document.getElementById('hud').classList.add('err');
+    console.error(e);
+  }
+}
+</script>
+</body>
+</html>
